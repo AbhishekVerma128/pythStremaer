@@ -1,18 +1,20 @@
 
 """
-Optimized Telegram Video Streaming Server
+Telegram Video Streaming Server
 FastAPI + Telethon
 
 Features:
-- Direct video streaming without signature
+- Direct video URL without signature
+- Parallel chunk downloading
+- Ordered streaming
 - HTTP Range support
-- Async prefetching
+- Video seeking
 - Metadata caching
 - Python 3.14 compatibility
-- Download speed monitoring
+- Automatic file reference refresh
 - Concurrent stream limits
-- File reference refresh
-- CORS support
+- Speed monitoring
+- Render deployment support
 
 URL:
     /stream/{channel_id}/{message_id}
@@ -25,9 +27,10 @@ import re
 import time
 
 from collections import OrderedDict
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
@@ -53,22 +56,39 @@ API_HASH = os.environ["TG_API_HASH"]
 SESSION = os.getenv("TG_SESSION", "stream_session")
 SESSION_STRING = os.getenv("TG_SESSION_STRING")
 
-# Telegram chunk size: 512 KiB
+HOST = os.getenv("HOST", "127.0.0.1")
+PORT = int(os.getenv("PORT", "8000"))
+
+# Telegram request size: 512 KiB
 CHUNK = 512 * 1024
 
-# 16 chunks = 8 MiB per active stream
-PREFETCH_CHUNKS = max(
-    1, int(os.getenv("PREFETCH_CHUNKS", "16"))
+# Parallel download requests per stream
+PARALLEL_WORKERS = max(
+    1,
+    min(16, int(os.getenv("PARALLEL_WORKERS", "4")))
 )
 
+# Maximum simultaneous video streams
+MAX_CONCURRENT_STREAMS = max(
+    1,
+    int(os.getenv("MAX_CONCURRENT_STREAMS", "5"))
+)
+
+# Global Telegram download concurrency
+MAX_DOWNLOAD_REQUESTS = max(
+    1,
+    int(os.getenv("MAX_DOWNLOAD_REQUESTS", "16"))
+)
+
+# Metadata cache
 MESSAGE_CACHE_TTL = 300
 MESSAGE_CACHE_MAX = 512
 
-MAX_CONCURRENT_STREAMS = max(
-    1, int(os.getenv("MAX_CONCURRENT_STREAMS", "10"))
-)
-
+# Speed logging interval
 LOG_INTERVAL = 5
+
+# Individual chunk timeout
+DOWNLOAD_TIMEOUT = 45
 
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -78,6 +98,16 @@ ALLOWED_ORIGINS = [
     ).split(",")
     if origin.strip()
 ]
+
+# Optional channel allowlist.
+# Empty means all channels accessible to the session.
+ALLOWED_CHANNELS = {
+    int(value.strip())
+    for value in os.getenv(
+        "ALLOWED_CHANNELS", ""
+    ).split(",")
+    if value.strip()
+}
 
 
 # =========================================================
@@ -99,9 +129,14 @@ logging.getLogger("telethon").setLevel(logging.WARNING)
 # =========================================================
 
 client = None
+
 stream_semaphore = None
+download_semaphore = None
 
 message_cache = OrderedDict()
+
+active_streams = 0
+total_bytes_sent = 0
 
 
 # =========================================================
@@ -113,13 +148,18 @@ async def lifespan(app: FastAPI):
 
     global client
     global stream_semaphore
+    global download_semaphore
 
     stream_semaphore = asyncio.Semaphore(
         MAX_CONCURRENT_STREAMS
     )
 
-    # Initialize inside a running event loop.
-    # Fixes Python 3.14 event loop error.
+    download_semaphore = asyncio.Semaphore(
+        MAX_DOWNLOAD_REQUESTS
+    )
+
+    # Initialize Telegram inside running event loop.
+    # Compatible with Python 3.14.
 
     client = TelegramClient(
         StringSession(SESSION_STRING)
@@ -140,26 +180,41 @@ async def lifespan(app: FastAPI):
 
         if not await client.is_user_authorized():
             raise RuntimeError(
-                "Telegram session not authorised. "
+                "Telegram session not authorized. "
                 "Run login.py first."
             )
 
         logger.info("Telegram connected successfully")
 
         logger.info(
-            "Chunk size: %s KB",
-            CHUNK // 1024
-        )
-
-        logger.info(
-            "Prefetch buffer: %.2f MiB per stream",
-            CHUNK * PREFETCH_CHUNKS / (1024 * 1024)
+            "Parallel workers: %s",
+            PARALLEL_WORKERS
         )
 
         logger.info(
             "Maximum concurrent streams: %s",
             MAX_CONCURRENT_STREAMS
         )
+
+        logger.info(
+            "Global download concurrency: %s",
+            MAX_DOWNLOAD_REQUESTS
+        )
+
+        logger.info(
+            "Chunk size: %s KiB",
+            CHUNK // 1024
+        )
+
+        logger.info(
+            "Parallel chunk window: %.2f MiB per stream",
+            PARALLEL_WORKERS * CHUNK / (1024 * 1024)
+        )
+
+        if not ALLOWED_CHANNELS:
+            logger.warning(
+                "No channel allowlist configured."
+            )
 
         yield
 
@@ -178,7 +233,8 @@ async def lifespan(app: FastAPI):
 # =========================================================
 
 app = FastAPI(
-    title="Telegram Video Streamer",
+    title="Telegram Parallel Video Streamer",
+    version="3.0.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None
@@ -215,6 +271,7 @@ async def get_cached_message(
 ):
 
     key = (channel_id, message_id)
+
     now = time.monotonic()
 
     if force_refresh:
@@ -230,19 +287,9 @@ async def get_cached_message(
 
             message_cache.move_to_end(key)
 
-            logger.debug(
-                "Metadata cache HIT: %s",
-                key
-            )
-
             return message
 
         message_cache.pop(key, None)
-
-    logger.debug(
-        "Metadata cache MISS: %s",
-        key
-    )
 
     message = await client.get_messages(
         channel_id,
@@ -259,6 +306,7 @@ async def get_cached_message(
         message_cache.move_to_end(key)
 
         while len(message_cache) > MESSAGE_CACHE_MAX:
+
             message_cache.popitem(last=False)
 
     return message
@@ -312,10 +360,10 @@ def parse_range(
         if suffix_length <= 0:
             invalid_range()
 
-        start = max(size - suffix_length, 0)
-        end = size - 1
-
-        return start, end
+        return (
+            max(size - suffix_length, 0),
+            size - 1
+        )
 
     # Normal range: bytes=1024-2048
     # Open range: bytes=1024-
@@ -336,7 +384,7 @@ def parse_range(
 
 
 # =========================================================
-# OPTIMIZED TELEGRAM STREAM GENERATOR
+# PARALLEL TELEGRAM STREAMING
 # =========================================================
 
 async def telegram_stream(
@@ -348,214 +396,276 @@ async def telegram_stream(
     size: int
 ):
 
+    global active_streams
+    global total_bytes_sent
+
     length = end - start + 1
 
-    queue = asyncio.Queue(
-        maxsize=PREFETCH_CHUNKS
-    )
+    aligned_start = start - (start % CHUNK)
 
-    sentinel = object()
+    current_message = message
 
-    async def producer():
+    refresh_lock = asyncio.Lock()
 
-        current_message = message
+    pending = {}
 
-        downloaded = 0
-        retries = 0
+    sent = 0
+
+    original_doc = message.document
+
+
+    # =====================================================
+    # DOWNLOAD SINGLE CHUNK
+    # =====================================================
+
+    async def download_chunk(offset: int):
+
+        nonlocal current_message
+
+        expected = min(
+            CHUNK,
+            size - offset
+        )
+
+        for attempt in range(3):
+
+            active_message = current_message
+
+            try:
+
+                async with download_semaphore:
+
+                    downloader = client.iter_download(
+                        active_message.media,
+                        offset=offset,
+                        request_size=CHUNK,
+                        chunk_size=CHUNK,
+                        limit=1,
+                        file_size=size
+                    )
+
+                    try:
+
+                        async with asyncio.timeout(
+                            DOWNLOAD_TIMEOUT
+                        ):
+
+                            async for chunk in downloader:
+
+                                data = bytes(chunk)
+
+                                if len(data) != expected:
+
+                                    raise IOError(
+                                        f"Incomplete chunk "
+                                        f"at offset {offset}: "
+                                        f"{len(data)}/{expected}"
+                                    )
+
+                                return data
+
+                        raise IOError(
+                            f"No data at offset {offset}"
+                        )
+
+                    finally:
+
+                        await downloader.close()
+
+            except FileReferenceExpiredError:
+
+                if attempt == 2:
+                    raise
+
+                async with refresh_lock:
+
+                    if current_message is active_message:
+
+                        logger.warning(
+                            "Refreshing expired file reference"
+                        )
+
+                        refreshed = await get_cached_message(
+                            channel_id,
+                            message_id,
+                            force_refresh=True
+                        )
+
+                        if (
+                            not refreshed
+                            or not refreshed.document
+                            or refreshed.document.id
+                            != original_doc.id
+                            or refreshed.document.size != size
+                        ):
+
+                            raise IOError(
+                                "Telegram media changed "
+                                "or is unavailable"
+                            )
+
+                        current_message = refreshed
+
+            except (TimeoutError, OSError) as exc:
+
+                if attempt == 2:
+                    raise
+
+                logger.warning(
+                    "Chunk retry | Offset: %s | "
+                    "Attempt: %s | Error: %s",
+                    offset,
+                    attempt + 1,
+                    exc
+                )
+
+                await asyncio.sleep(
+                    0.5 * (attempt + 1)
+                )
+
+        raise IOError(
+            f"Unable to download chunk at {offset}"
+        )
+
+
+    # =====================================================
+    # ORDERED PARALLEL DOWNLOAD
+    # =====================================================
+
+    async with stream_semaphore:
+
+        active_streams += 1
 
         started_at = time.perf_counter()
         last_log = started_at
 
+        next_offset = aligned_start
+        current_offset = aligned_start
+
         try:
 
-            while downloaded < length:
+            # Start initial parallel downloads.
 
-                current_offset = start + downloaded
+            for _ in range(PARALLEL_WORKERS):
 
-                # Align offset to 512 KiB boundary.
+                if next_offset > end:
+                    break
 
-                aligned_offset = (
-                    current_offset
-                    - (current_offset % CHUNK)
+                pending[next_offset] = asyncio.create_task(
+                    download_chunk(next_offset)
                 )
 
-                skip = current_offset - aligned_offset
+                next_offset += CHUNK
 
-                downloader = client.iter_download(
-                    current_message.media,
-                    offset=aligned_offset,
-                    request_size=CHUNK,
-                    chunk_size=CHUNK,
-                    file_size=size
+
+            # Send downloaded chunks in correct order.
+
+            while current_offset <= end:
+
+                task = pending[current_offset]
+
+                chunk = await task
+
+                pending.pop(current_offset)
+
+                # Trim unnecessary bytes from first
+                # and last chunks.
+
+                chunk_start = max(
+                    0,
+                    start - current_offset
                 )
 
-                first_chunk = True
+                chunk_end = min(
+                    len(chunk),
+                    end - current_offset + 1
+                )
 
-                try:
+                data = chunk[
+                    chunk_start:chunk_end
+                ]
 
-                    async for chunk in downloader:
+                # Schedule next download.
 
-                        if first_chunk:
+                if next_offset <= end:
 
-                            chunk = chunk[skip:]
-                            first_chunk = False
-
-                        remaining = length - downloaded
-
-                        if remaining <= 0:
-                            break
-
-                        if len(chunk) > remaining:
-                            chunk = chunk[:remaining]
-
-                        if not chunk:
-                            continue
-
-                        await queue.put(bytes(chunk))
-
-                        downloaded += len(chunk)
-
-                        now = time.perf_counter()
-
-                        if now - last_log >= LOG_INTERVAL:
-
-                            elapsed = max(
-                                now - started_at,
-                                0.001
-                            )
-
-                            speed = (
-                                downloaded
-                                / elapsed
-                                / (1024 * 1024)
-                            )
-
-                            progress = (
-                                downloaded / length
-                            ) * 100
-
-                            logger.info(
-                                "Video %s/%s | "
-                                "Downloaded: %.2f MiB | "
-                                "Speed: %.2f MiB/s | "
-                                "Progress: %.1f%% | "
-                                "Buffer: %s/%s",
-                                channel_id,
-                                message_id,
-                                downloaded / (1024 * 1024),
-                                speed,
-                                progress,
-                                queue.qsize(),
-                                PREFETCH_CHUNKS
-                            )
-
-                            last_log = now
-
-                        if downloaded >= length:
-                            break
-
-                    if downloaded < length:
-
-                        raise IOError(
-                            "Telegram returned incomplete data"
-                        )
-
-                except FileReferenceExpiredError:
-
-                    retries += 1
-
-                    if retries > 2:
-                        raise
-
-                    logger.warning(
-                        "File reference expired. Refreshing..."
+                    pending[next_offset] = asyncio.create_task(
+                        download_chunk(next_offset)
                     )
 
-                    current_message = await get_cached_message(
+                    next_offset += CHUNK
+
+                if data:
+
+                    yield data
+
+                    sent += len(data)
+
+                    total_bytes_sent += len(data)
+
+                now = time.perf_counter()
+
+                if now - last_log >= LOG_INTERVAL:
+
+                    elapsed = max(
+                        now - started_at,
+                        0.001
+                    )
+
+                    speed = (
+                        sent
+                        / elapsed
+                        / (1024 * 1024)
+                    )
+
+                    ready = sum(
+                        task.done()
+                        for task in pending.values()
+                    )
+
+                    logger.info(
+                        "Parallel Stream | "
+                        "Video: %s/%s | "
+                        "Sent: %.2f MiB | "
+                        "Speed: %.2f MiB/s | "
+                        "Mbps: %.2f | "
+                        "Ready: %s/%s | "
+                        "Active: %s",
                         channel_id,
                         message_id,
-                        force_refresh=True
+                        sent / (1024 * 1024),
+                        speed,
+                        speed * 8.388608,
+                        ready,
+                        len(pending),
+                        active_streams
                     )
 
-                    if (
-                        not current_message
-                        or not current_message.media
-                    ):
+                    last_log = now
 
-                        raise IOError(
-                            "Telegram media no longer available"
-                        )
+                current_offset += CHUNK
 
-                    refreshed_doc = current_message.document
-                    original_doc = message.document
+            if sent != length:
 
-                    if (
-                        not refreshed_doc
-                        or refreshed_doc.id != original_doc.id
-                        or refreshed_doc.size != size
-                    ):
-
-                        raise IOError(
-                            "Telegram media changed"
-                        )
-
-                finally:
-
-                    await downloader.close()
-
-            await queue.put(sentinel)
+                raise IOError(
+                    f"Incomplete stream: "
+                    f"{sent}/{length} bytes"
+                )
 
         except asyncio.CancelledError:
 
-            logger.debug(
-                "Download cancelled: %s/%s",
+            logger.info(
+                "Stream cancelled: %s/%s",
                 channel_id,
                 message_id
             )
 
             raise
 
-        except Exception as exc:
+        except Exception:
 
             logger.exception(
-                "Telegram download failed: %s/%s",
-                channel_id,
-                message_id
-            )
-
-            await queue.put(exc)
-
-    # Limit concurrent streams.
-
-    async with stream_semaphore:
-
-        producer_task = asyncio.create_task(
-            producer()
-        )
-
-        sent = 0
-        started_at = time.perf_counter()
-
-        try:
-
-            while True:
-
-                chunk = await queue.get()
-
-                if chunk is sentinel:
-                    break
-
-                if isinstance(chunk, Exception):
-                    raise chunk
-
-                sent += len(chunk)
-
-                yield chunk
-
-        except asyncio.CancelledError:
-
-            logger.info(
-                "Browser disconnected: %s/%s",
+                "Streaming failed: %s/%s",
                 channel_id,
                 message_id
             )
@@ -564,25 +674,60 @@ async def telegram_stream(
 
         finally:
 
-            producer_task.cancel()
+            # Cancel pending downloads when browser
+            # closes the video or seeks.
 
-            with suppress(asyncio.CancelledError):
-                await producer_task
+            for task in pending.values():
 
-            elapsed = max(
-                time.perf_counter() - started_at,
-                0.001
-            )
+                task.cancel()
 
-            logger.info(
-                "Stream closed | %s/%s | "
-                "Sent: %.2f MiB | "
-                "Average speed: %.2f MiB/s",
-                channel_id,
-                message_id,
-                sent / (1024 * 1024),
-                sent / elapsed / (1024 * 1024)
-            )
+            try:
+
+                if pending:
+
+                    await asyncio.gather(
+                        *pending.values(),
+                        return_exceptions=True
+                    )
+
+            finally:
+
+                pending.clear()
+
+                active_streams -= 1
+
+                elapsed = max(
+                    time.perf_counter() - started_at,
+                    0.001
+                )
+
+                logger.info(
+                    "Stream closed | "
+                    "Video: %s/%s | "
+                    "Sent: %.2f MiB | "
+                    "Average: %.2f MiB/s | "
+                    "Active: %s",
+                    channel_id,
+                    message_id,
+                    sent / (1024 * 1024),
+                    sent / elapsed / (1024 * 1024),
+                    active_streams
+                )
+
+
+# =========================================================
+# ROOT ENDPOINT
+# =========================================================
+
+@app.get("/")
+async def home():
+
+    return {
+        "status": "running",
+        "service": "Telegram Parallel Video Streamer",
+        "version": "3.0.0",
+        "parallel_workers": PARALLEL_WORKERS
+    }
 
 
 # =========================================================
@@ -602,19 +747,27 @@ async def health():
         content={
             "ok": connected,
             "telegram_connected": connected,
-            "cached_messages": len(message_cache),
+            "parallel_workers": PARALLEL_WORKERS,
             "chunk_size_kb": CHUNK // 1024,
-            "prefetch_chunks": PREFETCH_CHUNKS,
-            "buffer_mb": (
-                CHUNK * PREFETCH_CHUNKS
-            ) / (1024 * 1024),
-            "max_concurrent_streams": MAX_CONCURRENT_STREAMS
+            "max_concurrent_streams": MAX_CONCURRENT_STREAMS,
+            "max_download_requests": MAX_DOWNLOAD_REQUESTS,
+            "active_streams": active_streams,
+            "cached_messages": len(message_cache),
+            "parallel_window_mib": round(
+                PARALLEL_WORKERS * CHUNK
+                / (1024 * 1024),
+                2
+            ),
+            "total_sent_mib": round(
+                total_bytes_sent / (1024 * 1024),
+                2
+            )
         }
     )
 
 
 # =========================================================
-# DIRECT VIDEO STREAM ENDPOINT
+# VIDEO STREAM ENDPOINT
 # =========================================================
 
 @app.api_route(
@@ -628,8 +781,18 @@ async def stream(
 ):
 
     # No signature verification.
-    # No expiry.
-    # No user ID required.
+    # No user ID.
+    # No URL expiry.
+
+    if (
+        ALLOWED_CHANNELS
+        and channel_id not in ALLOWED_CHANNELS
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail="Channel not allowed"
+        )
 
     if client is None or not client.is_connected():
 
@@ -656,9 +819,10 @@ async def stream(
             detail="Video not found"
         )
 
-    doc = (
-        getattr(message, "document", None)
-        or getattr(message, "video", None)
+    doc = getattr(
+        message,
+        "document",
+        None
     )
 
     if doc is None:
@@ -723,7 +887,7 @@ async def stream(
         metadata_time
     )
 
-    # HEAD request returns metadata only.
+    # HEAD requests do not download video data.
 
     if request.method == "HEAD":
 
@@ -766,7 +930,7 @@ async def http_exc(
 
 
 # =========================================================
-# RUN SERVER
+# START SERVER
 # =========================================================
 
 if __name__ == "__main__":
@@ -775,7 +939,8 @@ if __name__ == "__main__":
 
     uvicorn.run(
         app,
-        host="127.0.0.1",
-        port=int(os.getenv("PORT", "8000")),
+        host=HOST,
+        port=PORT,
+        workers=1,
         access_log=True
     )
