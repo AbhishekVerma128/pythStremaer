@@ -1,6 +1,4 @@
-fastapi==0.115.*
-uvicorn[standard]==0.32.*
-telethon==1.37.*
-cryptg
-python-dotenv==1.0.*
-PyMySQL==1.1.*
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+telethon>=1.37,<2
+python-dotenv>=1,<2
