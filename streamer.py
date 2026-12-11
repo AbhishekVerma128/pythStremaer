@@ -1,4 +1,5 @@
-"""Fast Telegram video streaming with dedicated MTProto sender connections.
+"""Fast Telegram video & PDF streaming with dedicated MTProto sender connections
+and HMAC-SHA256 signed URL authorization for NotesCarrier.
 
 Architecture inspired by the connection-management approach in
 https://github.com/AbhishekVerma128/myrepo/tree/main/WebStreamer/utils
@@ -9,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import hmac
 import logging
 import os
 import re
@@ -18,7 +21,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from telethon import TelegramClient, utils
@@ -39,7 +42,7 @@ API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
 SESSION_PATH = os.getenv("TG_SESSION", "stream_session")
-HOST = os.getenv("HOST", "127.0.0.1")
+HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 CHUNK_SIZE = 512 * 1024  # GetFileRequest limit: 512 KiB, aligned to 4096 bytes.
 PARALLEL_WORKERS = max(1, min(8, int(os.getenv("PARALLEL_WORKERS", "4"))))
@@ -48,7 +51,39 @@ MAX_STREAMS = max(1, int(os.getenv("MAX_CONCURRENT_STREAMS", "5")))
 DOWNLOAD_TIMEOUT = max(5.0, float(os.getenv("DOWNLOAD_TIMEOUT", "30")))
 METADATA_TTL = max(5, int(os.getenv("METADATA_TTL", "300")))
 METADATA_MAX = max(1, int(os.getenv("METADATA_MAX", "256")))
-ALLOWED_ORIGINS = [s.strip() for s in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",") if s.strip()]
+ALLOWED_ORIGINS = [
+    s.strip()
+    for s in os.getenv("ALLOWED_ORIGINS", "https://notescarrier.cc,https://notescarrier.in").split(",")
+    if s.strip()
+]
+
+# Shared signing secret (MUST match STREAM_SIGNING_SECRET in PHP /backend/.env)
+STREAM_SIGNING_SECRET = os.getenv("STREAM_SIGNING_SECRET", "").strip().encode("utf-8")
+REQUIRE_SIGNED_STREAMS = os.getenv("REQUIRE_SIGNED_STREAMS", "true").strip().lower() != "false"
+
+
+def verify_stream_signature(
+    channel_id: int,
+    message_id: int,
+    uid: int | None = Query(default=None),
+    lid: int | None = Query(default=None),
+    exp: int | None = Query(default=None),
+    sig: str | None = Query(default=None),
+) -> None:
+    """Verifies short-lived HMAC-SHA256 query signature issued by PHP /api/lectures/stream.php."""
+    if not REQUIRE_SIGNED_STREAMS:
+        return
+    if len(STREAM_SIGNING_SECRET) < 32:
+        raise HTTPException(status_code=500, detail="STREAM_SIGNING_SECRET is not configured on streamer")
+    if uid is None or lid is None or exp is None or not sig:
+        raise HTTPException(status_code=403, detail="Signed stream parameters required")
+    if exp < int(time.time()):
+        raise HTTPException(status_code=403, detail="Stream link expired")
+
+    payload = f"{channel_id}:{message_id}:{uid}:{lid}:{exp}".encode("ascii")
+    expected_sig = hmac.new(STREAM_SIGNING_SECRET, payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_sig, sig):
+        raise HTTPException(status_code=403, detail="Invalid stream signature")
 
 
 @dataclass
@@ -213,7 +248,13 @@ async def lifespan(_app: FastAPI):
         await telegram.connect()
         if not await telegram.is_user_authorized():
             raise RuntimeError("Telegram session not authorized; create a StringSession or login first")
-        log.info("Telegram connected; workers=%d sender/DC=%d max_streams=%d", PARALLEL_WORKERS, MAX_DC_CONNECTIONS, MAX_STREAMS)
+        log.info(
+            "Telegram connected; workers=%d sender/DC=%d max_streams=%d signed=%s",
+            PARALLEL_WORKERS,
+            MAX_DC_CONNECTIONS,
+            MAX_STREAMS,
+            REQUIRE_SIGNED_STREAMS,
+        )
         yield
     finally:
         await asyncio.gather(*(p.close() for p in pools.values()), return_exceptions=True)
@@ -234,7 +275,11 @@ app.add_middleware(
 
 
 def invalid_range(size: int):
-    raise HTTPException(status_code=416, detail="Invalid byte range", headers={"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"})
+    raise HTTPException(
+        status_code=416,
+        detail="Invalid byte range",
+        headers={"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"},
+    )
 
 
 def parse_range(header: str | None, size: int) -> tuple[int, int]:
@@ -279,10 +324,17 @@ async def metadata(channel_id: int, message_id: int, refresh: bool = False) -> M
             raise HTTPException(status_code=404, detail="Telegram document not found")
         mime = (getattr(doc, "mime_type", None) or "application/octet-stream").lower()
         filename = (getattr(getattr(msg, "file", None), "name", None) or "").lower()
-        if not (mime.startswith("video/") or (mime == "application/octet-stream" and filename.endswith((".mp4", ".m4v", ".webm", ".mov")))):
-            raise HTTPException(status_code=415, detail="Message is not a video")
-        if mime == "application/octet-stream" and filename.endswith(".mp4"):
-            mime = "video/mp4"
+        is_video = mime.startswith("video/") or (
+            mime == "application/octet-stream" and filename.endswith((".mp4", ".m4v", ".webm", ".mov"))
+        )
+        is_pdf = mime == "application/pdf" or filename.endswith(".pdf")
+        if not (is_video or is_pdf):
+            raise HTTPException(status_code=415, detail="Message is not a supported video or PDF")
+        if mime == "application/octet-stream":
+            if filename.endswith(".mp4"):
+                mime = "video/mp4"
+            elif filename.endswith(".pdf"):
+                mime = "application/pdf"
         dc_id, location = utils.get_input_location(msg.media)
         result = MediaInfo(msg, dc_id, location, doc.size, mime, doc.id)
         cache[key] = (time.monotonic(), result)
@@ -344,7 +396,7 @@ async def stream_video(info: MediaInfo, channel_id: int, message_id: int, start:
                     if snapshot is current_info:
                         replacement = await metadata(channel_id, message_id, refresh=True)
                         if replacement.file_id != info.file_id or replacement.size != info.size:
-                            raise IOError("Telegram video changed while streaming")
+                            raise IOError("Telegram media changed while streaming")
                         current_info = replacement
                 log.warning("Refreshed expired Telegram media reference for %d/%d", channel_id, message_id)
             except (OSError, ConnectionError, TimeoutError) as exc:
@@ -391,7 +443,14 @@ async def stream_video(info: MediaInfo, channel_id: int, message_id: int, start:
                 await asyncio.gather(*pending.values(), return_exceptions=True)
             active_streams -= 1
             seconds = max(0.001, time.perf_counter() - begin)
-            log.info("Stream %d/%d sent %.2f MiB in %.2fs (%.2f MiB/s)", channel_id, message_id, sent / 1048576, seconds, sent / 1048576 / seconds)
+            log.info(
+                "Stream %d/%d sent %.2f MiB in %.2fs (%.2f MiB/s)",
+                channel_id,
+                message_id,
+                sent / 1048576,
+                seconds,
+                sent / 1048576 / seconds,
+            )
 
 
 @app.get("/")
@@ -402,19 +461,27 @@ async def home():
 @app.get("/health")
 async def health():
     connected = bool(telegram and telegram.is_connected())
-    return JSONResponse(status_code=200 if connected else 503, content={
-        "ok": connected,
-        "active_streams": active_streams,
-        "parallel_workers": PARALLEL_WORKERS,
-        "max_dc_connections": MAX_DC_CONNECTIONS,
-        "connections_by_dc": {str(dc): pool.connections for dc, pool in pools.items()},
-        "metadata_cache_entries": len(cache),
-        "app_bytes_sent_mib": round(sent_bytes / 1048576, 2),
-    })
+    return JSONResponse(
+        status_code=200 if connected else 503,
+        content={
+            "ok": connected,
+            "active_streams": active_streams,
+            "parallel_workers": PARALLEL_WORKERS,
+            "max_dc_connections": MAX_DC_CONNECTIONS,
+            "connections_by_dc": {str(dc): pool.connections for dc, pool in pools.items()},
+            "metadata_cache_entries": len(cache),
+            "app_bytes_sent_mib": round(sent_bytes / 1048576, 2),
+        },
+    )
 
 
 @app.api_route("/stream/{channel_id}/{message_id}", methods=["GET", "HEAD"])
-async def stream(channel_id: int, message_id: int, request: Request):
+async def stream(
+    channel_id: int,
+    message_id: int,
+    request: Request,
+    _: None = Depends(verify_stream_signature),
+):
     if telegram is None or not telegram.is_connected():
         raise HTTPException(status_code=503, detail="Telegram unavailable")
     try:
